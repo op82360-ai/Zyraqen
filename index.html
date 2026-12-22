@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="apple-mobile-web-app-title" content="Zyraqen">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zyraqen</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: flex; flex-direction: column; background: #12122b; color: #f2f2ff; font: 16px/1.5 system-ui, sans-serif; }
+  header, form { padding: 12px 16px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  header b { font-size: 20px; color: #5ce1e6; margin-right: auto; }
+  #log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .msg { max-width: 85%; padding: 10px 14px; border-radius: 16px; background: #24244a; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .user { align-self: flex-end; background: #1d5c63; }
+  button, textarea, .file { font: inherit; border: 0; border-radius: 12px; padding: 10px 14px; background: #2c2c5c; color: inherit; cursor: pointer; }
+  textarea { flex: 1 1 200px; resize: none; cursor: text; }
+  .send { background: #5ce1e6; color: #12122b; font-weight: 700; }
+  button:disabled { opacity: .5; }
+  #picked { width: 100%; font-size: 14px; color: #ffc857; }
+  #file { position: absolute; opacity: 0; width: 1px; height: 1px; }
+</style>
+</head>
+<body>
+<header>
+  <b>✦ Zyraqen</b>
+  <label><input type="checkbox" id="speak"> Озвучивать</label>
+  <button id="reset" type="button">Новый чат</button>
+</header>
+<div id="log" aria-live="polite"></div>
+<form id="form">
+  <div id="picked"></div>
+  <label class="file">📎 Файл<input type="file" id="file" multiple accept="image/*,video/*,.pdf,.txt,.md,.csv,.json,.py,.js,.html,.css"></label>
+  <button type="button" id="mic">🎤 Голос</button>
+  <textarea id="text" rows="2" aria-label="Сообщение" placeholder="Напишите сообщение…"></textarea>
+  <button class="send" id="send">Отправить</button>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+let history = [];
+function store(op, value) {
+  try { return op === 'set' ? localStorage.setItem('zq', value) : localStorage.getItem('zq'); } catch { return null; }
+}
+
+function show(text, who) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + who;
+  el.textContent = text;
+  $('log').append(el);
+  el.scrollIntoView();
+  return el;
+}
+
+const base64 = file => new Promise((ok, fail) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result.split(',')[1]);
+  r.onerror = () => fail(new Error('не удалось прочитать ' + file.name));
+  r.readAsDataURL(file);
+});
+
+// Картинки уменьшаем, чтобы отправка была быстрой и дешёвой
+function toJpeg(source, width, height) {
+  const k = Math.min(1, 1568 / Math.max(width, height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(width * k);
+  c.height = Math.round(height * k);
+  c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
+  return { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: c.toDataURL('image/jpeg', 0.85).split(',')[1] } };
+}
+
+// Из видео берём 8 кадров (звук не передаётся)
+async function videoFrames(file) {
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true; // нужно для iPhone
+  v.preload = 'auto';
+  v.src = URL.createObjectURL(file);
+  const wait = name => new Promise((ok, fail) => {
+    v.addEventListener(name, ok, { once: true });
+    v.addEventListener('error', () => fail(new Error('браузер не открывает это видео')), { once: true });
+  });
+  const loaded = wait('loadeddata');
+  v.load();
+  v.play().then(() => v.pause()).catch(() => {});
+  await loaded;
+  if (!isFinite(v.duration)) throw new Error('не удалось определить длину видео');
+  const frames = [{ type: 'text', text: `Это 8 кадров по порядку из видео «${file.name}», без звука.` }];
+  for (let i = 0; i < 8; i++) {
+    const seeked = wait('seeked');
+    v.currentTime = v.duration * (i + 0.5) / 8;
+    await seeked;
+    frames.push(toJpeg(v, v.videoWidth, v.videoHeight));
+  }
+  URL.revokeObjectURL(v.src);
+  return frames;
+}
+
+async function toBlocks(file) {
+  if (file.type.startsWith('image/')) {
+    const bmp = await createImageBitmap(file);
+    return [toJpeg(bmp, bmp.width, bmp.height)];
+  }
+  if (file.type.startsWith('video/')) return videoFrames(file);
+  if (file.type === 'application/pdf') {
+    return [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: await base64(file) } }];
+  }
+  if (file.size > 500000) throw new Error('текстовый файл больше 500 КБ');
+  return [{ type: 'text', text: `Файл «${file.name}»:\n${await file.text()}` }];
+}
+
+$('file').onchange = () => $('picked').textContent = [...$('file').files].map(f => f.name).join(', ');
+
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  const text = $('text').value.trim();
+  const files = [...$('file').files];
+  if ($('send').disabled || (!text && !files.length)) return;
+  $('send').disabled = $('reset').disabled = true;
+  // iPhone разрешает озвучку только после нажатия
+  if ($('speak').checked) speechSynthesis.speak(new SpeechSynthesisUtterance(''));
+  const mine = show([text, ...files.map(f => '📎 ' + f.name)].filter(Boolean).join('\n'), 'user');
+  const wait = show('Думаю…', 'bot');
+  try {
+    const content = (await Promise.all(files.map(toBlocks))).flat();
+    content.push({ type: 'text', text: text || 'Посмотри на это и помоги.' });
+    const messages = [...history, { role: 'user', content }];
+    const res = await fetch('/chat', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Password': encodeURIComponent(store('get') || '') }, body: JSON.stringify({ messages }) });
+    const data = await res.json();
+    if (res.status === 401) {
+      store('set', prompt('Введите пароль Zyraqen') || '');
+      throw new Error('Нужен пароль. Введите его и отправьте сообщение ещё раз.');
+    }
+    if (!res.ok) throw new Error(data.error);
+    history = [...messages, { role: 'assistant', content: data.reply }];
+    wait.textContent = data.reply;
+    $('text').value = '';
+    $('file').value = '';
+    $('picked').textContent = '';
+    if ($('speak').checked) {
+      const u = new SpeechSynthesisUtterance(data.reply);
+      u.lang = /[а-яё]/i.test(data.reply) ? 'ru-RU' : 'en-US';
+      speechSynthesis.cancel();
+      speechSynthesis.speak(u);
+    }
+  } catch (err) {
+    wait.textContent = '⚠️ ' + err.message;
+    mine.style.opacity = 0.6;
+  }
+  $('send').disabled = $('reset').disabled = false;
+};
+
+$('text').onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit(); }
+};
+$('reset').onclick = () => { history = []; $('log').textContent = ''; speechSynthesis.cancel(); };
+
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+$('mic').onclick = () => {
+  if (!Recognition) return show('Этот браузер не распознаёт речь. Нажмите микрофон на клавиатуре.', 'bot');
+  const r = new Recognition();
+  r.lang = 'ru-RU';
+  r.onresult = e => $('text').value = ($('text').value + ' ' + e.results[0][0].transcript).trim();
+  r.onerror = e => show('Микрофон: ' + e.error, 'bot');
+  r.onend = () => $('mic').textContent = '🎤 Голос';
+  $('mic').textContent = '🔴 Слушаю…';
+  r.start();
+};
+</script>
+</body>
+</html>
